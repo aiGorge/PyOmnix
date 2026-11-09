@@ -1909,107 +1909,19 @@ class DataManipulator:
 
     @staticmethod
     def gui_pan_color() -> None:
-        """
-        GUI for selecting the color
-        """
+        """Open the colour browser and offline palette recommendations."""
         try:
-            from PyQt6.QtCore import Qt, pyqtSignal
-            from PyQt6.QtGui import QBrush, QColor
-            from PyQt6.QtWidgets import (
-                QApplication,
-                QHBoxLayout,
-                QHeaderView,
-                QLabel,
-                QTableWidget,
-                QTableWidgetItem,
-                QVBoxLayout,
-                QWidget,
-            )
+            from PyQt6.QtWidgets import QApplication
         except ImportError:
             logger.error("PyQt6 is not installed")
             return
 
-        def rgb_float_to_int(rgb_tuple):
-            return tuple(int(c * 255) for c in rgb_tuple)
-
-        class ColorPaletteWidget(QTableWidget):
-            colorSelected = pyqtSignal(str, tuple, str)
-
-            def __init__(self, _rgb_mat, _color_dict):
-                super().__init__(len(_rgb_mat), 48)
-                self.rgb_mat = _rgb_mat
-                self.color_dict = _color_dict
-                self.init_ui()
-
-            def init_ui(self):
-                self.verticalHeader().setVisible(False)
-                self.horizontalHeader().setVisible(False)
-                self.horizontalHeader().setSectionResizeMode(
-                    QHeaderView.ResizeMode.Stretch
-                )
-                self.verticalHeader().setSectionResizeMode(
-                    QHeaderView.ResizeMode.Stretch
-                )
-
-                for r in range(len(self.rgb_mat)):
-                    for c in range(48):
-                        rgb = self.rgb_mat[r][c]
-                        item = QTableWidgetItem()
-                        # Convert RGB float to int (0-255)
-                        rgb_int = rgb_float_to_int(rgb)
-                        qcolor = QColor(*rgb_int)
-                        item.setBackground(QBrush(qcolor))
-                        self.setItem(r, c, item)
-
-                self.cellClicked.connect(self.handle_cell_click)
-
-            def handle_cell_click(self, row, col):
-                index = row * 48 + col
-                if index < len(self.color_dict["names"]):
-                    color_name = self.color_dict["names"][index]
-                else:
-                    color_name = "Unknown"
-                rgb = self.rgb_mat[row][col]
-                rgb_int = rgb_float_to_int(rgb)
-                hex_val = "#{:02X}{:02X}{:02X}".format(*rgb_int)
-                self.colorSelected.emit(color_name, rgb_int, hex_val)
-
-        class MainWindow(QWidget):
-            def __init__(self):
-                super().__init__()
-                rgb_mat, color_dict = DataManipulator.sel_pan_color(data_extract=True)
-                self.color_widget = ColorPaletteWidget(rgb_mat, color_dict)
-
-                # Info labels
-                self.name_label = QLabel("Name: N/A")
-                self.rgb_label = QLabel("RGB: N/A")
-                self.hex_label = QLabel("Hex: N/A")
-
-                # Layout for info panel
-                info_layout = QHBoxLayout()
-                info_layout.addWidget(self.name_label)
-                info_layout.addWidget(self.rgb_label)
-                info_layout.addWidget(self.hex_label)
-
-                main_layout = QVBoxLayout()
-                main_layout.addWidget(self.color_widget)
-                main_layout.addLayout(info_layout)
-
-                self.setLayout(main_layout)
-                self.setWindowTitle("Color Palette Selector")
-                self.resize(1200, 900)
-
-                # Connect signal
-                self.color_widget.colorSelected.connect(self.update_info)
-
-            def update_info(self, name, rgb_int, hex_str):
-                self.name_label.setText(f"Name: {name}")
-                self.rgb_label.setText(f"RGB: {rgb_int}")
-                self.hex_label.setText(f"Hex: {hex_str}")
+        from .palette_gui import PaletteWindow
 
         app = QApplication(sys.argv)
-        w = MainWindow()
-        w.show()
+        rgb_mat, color_dict = DataManipulator.sel_pan_color(data_extract=True)
+        window = PaletteWindow(rgb_mat, color_dict)
+        window.show()
         sys.exit(app.exec())
 
     @staticmethod
