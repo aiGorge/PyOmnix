@@ -10,17 +10,21 @@ and updated directly.
 Focus in this iteration:
 - File/Folder manager in a tree view (in-memory project)
 - Load CSV/TXT and HDF5 (with project metadata preservation)
-- Select X/Y columns and plot with Matplotlib
+- Select X/Y columns and plot with Plotly
 - Split sweeps using DataSplitter (into new virtual files)
 - Export selected to CSV/Excel/HDF5
 
 Notes:
+- Input files are read only. Renaming, deleting, and splitting affect memory only.
+- Exports require a new filename and never overwrite an existing file.
 - No changes are made to existing APIs like data_manipulator.py
 - This module can be run as a standalone utility for convenience
 """
 
 from __future__ import annotations
 
+import csv
+import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -68,6 +72,7 @@ from matplotlib.figure import Figure
 from ..omnix_logger import get_logger
 from .data_manipulator import DataManipulator
 from .data_splitter import DataSplitter
+from .dialog_directories import dialog_path, remember_directory
 
 logger = get_logger(__name__)
 
@@ -155,7 +160,7 @@ class InMemoryProject:
 
     def add_folder(self, name: str, parent_folder: str | None = None) -> FileNode:
         if name in self.nodes:
-            return self.nodes[name]
+            raise ValueError(f"An item named {name!r} already exists")
         node = FileNode(name=name, is_folder=True, parent_folder=parent_folder)
         self.nodes[name] = node
         if parent_folder and parent_folder in self.nodes:
@@ -165,6 +170,8 @@ class InMemoryProject:
         return node
 
     def add_file(self, name: str, data: pd.DataFrame, parent_folder: str | None = None) -> FileNode:
+        if name in self.nodes:
+            raise ValueError(f"An item named {name!r} already exists")
         node = FileNode(name=name, is_folder=False, parent_folder=parent_folder, data=data)
         self.nodes[name] = node
         if parent_folder and parent_folder in self.nodes:
@@ -172,6 +179,18 @@ class InMemoryProject:
         else:
             self.root_items.append(name)
         return node
+
+    def rename_item(self, name: str, new_name: str) -> None:
+        if new_name in self.nodes:
+            raise ValueError(f"An item named {new_name!r} already exists")
+        node = self.nodes.pop(name)
+        node.name = new_name
+        self.nodes[new_name] = node
+        siblings = (self.nodes[node.parent_folder].children
+                    if node.parent_folder else self.root_items)
+        siblings[siblings.index(name)] = new_name
+        for child in node.children:
+            self.nodes[child].parent_folder = new_name
 
     def get_current_data(self, name: str) -> pd.DataFrame | None:
         node = self.nodes.get(name)
@@ -320,6 +339,7 @@ class EasyDataWindow(QMainWindow):
         self.resize(1400, 900)
 
         self.project = InMemoryProject()
+        self.source_paths: set[Path] = set()
         self.splitter = DataSplitter()
 
         # Central layout: left tree, right plot panel
@@ -413,11 +433,11 @@ class EasyDataWindow(QMainWindow):
         ops_group = QGroupBox("Operations", left_panel)
         ops_layout = QHBoxLayout(ops_group)
         ops_layout.setSpacing(8)
-        self.btn_plot = QPushButton("Plot")
+        self.btn_plot = QPushButton("Plot (Static)")
         self.btn_split = QPushButton("Split Sweeps")
         self.btn_export = QPushButton("Export")
         for b, tip in (
-            (self.btn_plot, "Plot selected data using chosen X/Y"),
+            (self.btn_plot, "Open a static figure editor using selected data and X/Y columns"),
             (self.btn_split, "Detect and split multi-sweep files"),
             (self.btn_export, "Export selected files/folders"),
         ):
@@ -462,7 +482,7 @@ class EasyDataWindow(QMainWindow):
         self.btn_new_folder.clicked.connect(self.create_folder)
         self.btn_add_files.clicked.connect(self.add_files)
         self.btn_import.clicked.connect(self.import_project)
-        self.btn_plot.clicked.connect(self.plot_data)
+        self.btn_plot.clicked.connect(self.open_static_plot)
         self.btn_split.clicked.connect(self.split_sweeps)
         self.btn_export.clicked.connect(self.export_selected)
         self.tree.itemSelectionChanged.connect(self.on_selection_changed)
@@ -553,6 +573,7 @@ class EasyDataWindow(QMainWindow):
         parent_name = self._item_name(parent_item) if parent_item else None
         if parent_name and not self.project.nodes[parent_name].is_folder:
             parent_name = None
+            parent_item = None
 
         node = self.project.add_folder(name, parent_name)
         item = QTreeWidgetItem([name, "Folder", "-", "-"])
@@ -568,15 +589,17 @@ class EasyDataWindow(QMainWindow):
         paths, _ = QFileDialog.getOpenFileNames(
             self,
             "Select data files",
-            "",
+            dialog_path("data_import"),
             "Data files (*.txt *.csv *.dat *.tsv);;HDF5 files (*.h5 *.hdf5);;All files (*.*)",
         )
         if not paths:
             return
+        remember_directory("data_import", Path(paths[0]).parent)
         parent_item = self.tree.currentItem()
         parent_name = self._item_name(parent_item) if parent_item else None
         if parent_name and not self.project.nodes[parent_name].is_folder:
             parent_name = None
+            parent_item = None
 
         for p in paths:
             try:
@@ -602,7 +625,7 @@ class EasyDataWindow(QMainWindow):
         p, _ = QFileDialog.getOpenFileName(
             self,
             "Import Project",
-            "",
+            dialog_path("project_import"),
             "Project files (*.h5 *.hdf5);;All files (*.*)",
         )
         if not p:
@@ -613,10 +636,8 @@ class EasyDataWindow(QMainWindow):
                 != QMessageBox.StandardButton.Yes
             ):
                 return
-            self.tree.clear()
-            self.project = InMemoryProject()
-        self._import_hdf5(Path(p), None, None)
-        self._log(f"Imported project: {Path(p).name}")
+        remember_directory("project_import", Path(p).parent)
+        self._import_hdf5(Path(p), None, None, replace=True)
 
     def show_context_menu(self, pos: QtCore.QPoint) -> None:
         item = self.tree.itemAt(pos)
@@ -644,10 +665,7 @@ class EasyDataWindow(QMainWindow):
         if new_name in self.project.nodes:
             QMessageBox.warning(self, "Error", "An item with this name exists")
             return
-        node = self.project.nodes[name]
-        node.name = new_name  # type: ignore[attr-defined]
-        self.project.nodes[new_name] = node
-        del self.project.nodes[name]
+        self.project.rename_item(name, new_name)
         item.setText(0, new_name)
         self._log(f"Renamed '{name}' -> '{new_name}'")
 
@@ -674,9 +692,40 @@ class EasyDataWindow(QMainWindow):
         self._log("Deleted item(s)")
 
     # ------------------------------ Plot & update -----------------------------
+    def open_static_plot(self) -> None:
+        from .static_plot_gui import StaticPlotWindow
+
+        names = []
+        for item in self._selected_items():
+            name = self._item_name(item)
+            if name:
+                names.extend(self.project.get_files_recursive(name))
+        names = list(dict.fromkeys(names))
+        x, y = self.combo_x.currentText(), self.combo_y.currentText()
+        if not names or not x or not y:
+            QMessageBox.information(self, "Static plot", "Select files and X/Y columns first.")
+            return
+        datasets = []
+        for name in names:
+            data = self.project.get_current_data(name)
+            if data is None or x not in data.columns or y not in data.columns:
+                QMessageBox.warning(self, "Static plot", f"{name}: missing data or selected columns")
+                return
+            datasets.append((name, data))
+        try:
+            window = StaticPlotWindow(datasets, x, y, self.source_paths, parent=self)
+        except (ValueError, TypeError) as exc:
+            QMessageBox.warning(self, "Static plot", str(exc))
+            return
+        if window.apply_preview():
+            window.show()
+        else:
+            window.close()
+
     def on_selection_changed(self) -> None:
         items = self._selected_items()
         if not items:
+            self.plot_data()
             return
         # prefer first file to populate axes
         for it in items:
@@ -722,12 +771,13 @@ class EasyDataWindow(QMainWindow):
                 continue
             valid.append((idx, fname, df[x_col], df[y_col]))
 
-        if valid and getattr(self, "fig", None) is not None:
+        if getattr(self, "fig", None) is not None:
             # update axis labels and ensure enough traces
             fig = cast(go.Figure, self.fig)
             try:
                 fig.update_xaxes(title_text=x_col, row=1, col=1)
                 fig.update_yaxes(title_text=y_col, row=1, col=1)
+                fig.data = fig.data[:len(valid)]
                 existing = len(fig.data)
                 needed = len(valid)
                 for _ in range(max(0, needed - existing)):
@@ -832,6 +882,9 @@ class EasyDataWindow(QMainWindow):
                         param_label=(param_abbrev or param_col) if param_col else None,
                         param_value=param_val,
                     )
+                    if out_name in self.project.nodes:
+                        QMessageBox.warning(self, "Name conflict", f"An item named {out_name!r} already exists")
+                        return
                     node = self.project.add_file(out_name, part_df, parent_folder)
                     item = QTreeWidgetItem([out_name, "File", "Original", f"{len(part_df):,} rows"])
                     node.tree_item = item
@@ -894,8 +947,10 @@ class EasyDataWindow(QMainWindow):
                 if not line:
                     continue
 
-                # Split by tabs first, then by spaces
-                if "\t" in line:
+                # Use the same separator for header and data detection.
+                if "," in line:
+                    parts = next(csv.reader([line]))
+                elif "\t" in line:
                     parts = line.split("\t")
                 else:
                     parts = line.split()
@@ -946,7 +1001,7 @@ class EasyDataWindow(QMainWindow):
                 if valid_parts >= len(parts) * 0.7 and len(parts) > 1:
                     header_line = parts
                     header_row_idx = i
-                    separator = "\t" if "\t" in line else r"\s+"
+                    separator = "," if "," in line else ("\t" if "\t" in line else r"\s+")
                     break
 
             if header_line is None or header_row_idx is None:
@@ -963,7 +1018,8 @@ class EasyDataWindow(QMainWindow):
                     data_start += 1
                     continue
 
-                parts = line.split(separator)
+                parts = (next(csv.reader([line])) if separator == ","
+                         else re.split(separator, line))
 
                 # Check if this line looks like a header repetition
                 if len(parts) == len(clean_columns):
@@ -992,12 +1048,15 @@ class EasyDataWindow(QMainWindow):
 
                 data_start += 1
 
+            if data_start == len(lines):
+                raise ValueError("No numeric data found in the first 10 lines")
             return clean_columns, data_start, separator
 
         except Exception as e:
             raise ValueError(f"Failed to detect data structure: {e}") from e
 
     def _load_text_file(self, path: str | Path, if_check: bool = True) -> pd.DataFrame | None:
+        self.source_paths.add(Path(path).resolve())
         try:
             if if_check:
                 detected_columns, data_start_row, separator = self._detect_data_structure(path)
@@ -1008,17 +1067,11 @@ class EasyDataWindow(QMainWindow):
                     df = pd.read_csv(
                         path, sep=separator, header=None, skiprows=data_start_row, encoding="utf-8"
                     )
-                    if len(detected_columns) < len(df.columns):
-                        df = df.iloc[:, : len(detected_columns)]
-                        df.columns = detected_columns
-                        self._log(f"Trimmed columns: {df.columns}")
-                    elif len(detected_columns) > len(df.columns):
-                        df.columns = detected_columns[: len(df.columns)]
-                        self._log(
-                            f"detected columns more than dataframe columns: {detected_columns}"
-                        )
-                    else:
-                        df.columns = detected_columns
+                    if len(detected_columns) != len(df.columns):
+                        raise ValueError("Header and data column counts do not match")
+                    if len(set(detected_columns)) != len(detected_columns):
+                        raise ValueError("Duplicate column names are not supported")
+                    df.columns = detected_columns
                 else:
                     msg = f"Failed to load {path}: No data structure detected"
                     self._log(msg)
@@ -1032,8 +1085,8 @@ class EasyDataWindow(QMainWindow):
             for c in df.columns:
                 if df[c].dtype == object:
                     try:
-                        df[c] = pd.to_numeric(df[c], errors="coerce")
-                    except:
+                        df[c] = pd.to_numeric(df[c], errors="raise")
+                    except (ValueError, TypeError):
                         pass
             return df
         except Exception as e:
@@ -1041,27 +1094,57 @@ class EasyDataWindow(QMainWindow):
             self._log(msg, log_type="error")
             return None
 
+    def _reserve_export(self, path: str | Path) -> Path:
+        """Exports are new files only; source paths remain protected for this session."""
+        target = Path(path).resolve()
+        if ":" in target.name:
+            raise ValueError("Export filename must not name an alternate data stream")
+        if target in self.source_paths:
+            raise ValueError("Cannot export to an input file. Choose a new filename.")
+        # Exclusive creation also rejects hard links and existing output files.
+        with target.open("xb"):
+            pass
+        return target
+
     def _export_csv(self, files: list[str]) -> None:
         if len(files) == 1:
             p, _ = QFileDialog.getSaveFileName(
-                self, "Save CSV", files[0] + ".csv", "CSV files (*.csv)"
+                self, "Save CSV", dialog_path("data_export", Path(files[0]).name + ".csv"),
+                "CSV files (*.csv)"
             )
             if not p:
                 return
             df = self.project.get_current_data(files[0])
             if df is not None:
-                df.to_csv(p, index=False)
+                try:
+                    target = self._reserve_export(p)
+                    df.to_csv(target, index=False)
+                except (OSError, ValueError) as exc:
+                    QMessageBox.critical(self, "Export Error", str(exc))
+                    return
+                remember_directory("data_export", target.parent)
                 self._log(f"Exported: {Path(p).name}")
             return
         # multiple
-        directory = QFileDialog.getExistingDirectory(self, "Select export directory")
+        directory = QFileDialog.getExistingDirectory(
+            self, "Select export directory", dialog_path("data_export")
+        )
         if not directory:
             return
         out_dir = Path(directory)
         for name in files:
             df = self.project.get_current_data(name)
             if df is not None:
-                (out_dir / f"{name}.csv").write_text(df.to_csv(index=False))
+                try:
+                    filename = f"{name}.csv"
+                    if Path(filename).name != filename:
+                        raise ValueError("Export name must not contain a directory path")
+                    target = self._reserve_export(out_dir / filename)
+                    df.to_csv(target, index=False, encoding="utf-8")
+                except (OSError, ValueError) as exc:
+                    QMessageBox.critical(self, "Export Error", str(exc))
+                    return
+        remember_directory("data_export", out_dir)
         self._log(f"Exported {len(files)} files to {out_dir}")
 
     def _export_excel(self, files: list[str]) -> None:
@@ -1071,7 +1154,7 @@ class EasyDataWindow(QMainWindow):
             QMessageBox.warning(self, "Select columns", "Please select X and Y columns first.")
             return
         p, _ = QFileDialog.getSaveFileName(
-            self, "Save Excel", "combined.xlsx", "Excel files (*.xlsx)"
+            self, "Save Excel", dialog_path("data_export", "combined.xlsx"), "Excel files (*.xlsx)"
         )
         if not p:
             return
@@ -1088,19 +1171,25 @@ class EasyDataWindow(QMainWindow):
                 QMessageBox.information(self, "No data", "No valid data to export.")
                 return
             combined = pd.concat(col_frames, axis=1)
+            p = str(self._reserve_export(p))
             with pd.ExcelWriter(p, engine="openpyxl", mode="w") as writer:
                 combined.to_excel(writer, sheet_name="Combined_Data", index=False)
+            remember_directory("data_export", Path(p).parent)
             self._log(f"Exported Excel: {Path(p).name}")
         except Exception as e:
             QMessageBox.critical(self, "Export Error", str(e))
 
     def _export_hdf5(self, files: list[str]) -> None:
         p, _ = QFileDialog.getSaveFileName(
-            self, "Export Project", "project.h5", "HDF5 files (*.h5)"
+            self, "Export Project", dialog_path("data_export", "project.h5"), "HDF5 files (*.h5)"
         )
         if not p:
             return
         try:
+            import importlib
+
+            importlib.import_module("tables")  # Check before creating output.
+            p = str(self._reserve_export(p))
             store = pd.HDFStore(p, mode="w")
         except Exception as e:
             QMessageBox.critical(self, "Export Error", f"Failed to create HDF5: {e}")
@@ -1139,6 +1228,7 @@ class EasyDataWindow(QMainWindow):
             traverse(None)
             order_map = {n: i for i, n in enumerate(ordered)}
 
+            data_keys = {name: f"/data/item_{i}" for i, name in enumerate(files)}
             meta_rows = []
             for name in all_items:
                 node = self.project.nodes.get(name)
@@ -1146,6 +1236,7 @@ class EasyDataWindow(QMainWindow):
                     continue
                 meta_rows.append(
                     {
+                        "data_key": data_keys.get(name, ""),
                         "name": node.name,
                         "is_folder": node.is_folder,
                         "parent_folder": node.parent_folder or "",
@@ -1160,119 +1251,72 @@ class EasyDataWindow(QMainWindow):
                 df = self.project.get_current_data(name)
                 if df is None:
                     continue
-                safe_path = (
-                    self.project.get_item_path(name)
-                    .replace("\\", "/")
-                    .replace("/", "__")
-                    .replace(".", "_")
-                    .replace(" ", "_")
-                )
-                key = f"/data/{safe_path}"
+                key = data_keys[name]
                 store.put(key, df, format="table")
+        remember_directory("data_export", Path(p).parent)
         self._log(f"Exported HDF5: {Path(p).name}")
 
     def _import_hdf5(
-        self, path: Path, target_folder: str | None, parent_item: QTreeWidgetItem | None
+        self, path: Path, target_folder: str | None, parent_item: QTreeWidgetItem | None,
+        *, replace: bool = False,
     ) -> None:
+        self.source_paths.add(path.resolve())
+        staged = InMemoryProject()
         try:
-            try:
-                import importlib
-
-                importlib.import_module("tables")
-            except Exception:  # pragma: no cover - optional dependency
-                QMessageBox.critical(
-                    self,
-                    "Missing Dependency",
-                    "The 'tables' package is required for HDF5 support.\nInstall via: pip install tables",
-                )
-                return
-            store = pd.HDFStore(str(path), mode="r")
-        except Exception as e:
-            QMessageBox.critical(self, "Import Error", f"Failed to open HDF5: {e}")
-            return
-
-        with store:
-            keys = store.keys()
-            if "/__metadata__" in keys:
-                meta = store.get("/__metadata__")
-                name_to_item: dict[str, QTreeWidgetItem] = {}
-                # ensure parent-first ordering
-                if "path" in meta.columns:
-                    meta["depth"] = meta["path"].astype(str).str.count("/") + 1
-                    meta = meta.sort_values(
-                        ["depth", "order" if "order" in meta.columns else "depth"]
-                    )  # type: ignore[index]
-                for _, row in meta.iterrows():
-                    item_name = str(row["name"])  # type: ignore[index]
-                    is_folder = bool(row["is_folder"])  # type: ignore[index]
-                    parent_name = str(row.get("parent_folder", "") or "")
-                    if is_folder:
-                        node = self.project.add_folder(item_name, parent_name or target_folder)
-                        item = QTreeWidgetItem([item_name, "Folder", "-", "-"])
-                        node.tree_item = item
-                        if parent_name and parent_name in name_to_item:
-                            name_to_item[parent_name].addChild(item)
-                            name_to_item[parent_name].setExpanded(True)
-                        elif parent_item:
-                            parent_item.addChild(item)
-                            parent_item.setExpanded(True)
+            # Read and validate everything before touching the current project or tree.
+            with pd.HDFStore(str(path), mode="r") as store:
+                if "/__metadata__" in store.keys():
+                    meta = store.get("/__metadata__")
+                    meta = meta.assign(depth=meta["path"].astype(str).str.count("/"))
+                    meta = meta.sort_values(["depth", "order"] if "order" in meta else ["depth"])
+                    for _, row in meta.iterrows():
+                        name = str(row["name"])
+                        parent = str(row.get("parent_folder", "") or "") or None
+                        if parent and (parent not in staged.nodes or not staged.nodes[parent].is_folder):
+                            raise ValueError(f"Invalid parent folder: {parent}")
+                        if bool(row["is_folder"]):
+                            staged.add_folder(name, parent)
                         else:
-                            self.tree.addTopLevelItem(item)
-                        name_to_item[item_name] = item
-                    else:
-                        safe_path = (
-                            str(row["path"])  # type: ignore[index]
-                            .replace("\\", "/")
-                            .replace("/", "__")
-                            .replace(".", "_")
-                            .replace(" ", "_")
-                        )
-                        data_key = f"/data/{safe_path}"
-                        if data_key in keys:
-                            df = store.get(data_key)
-                            node = self.project.add_file(
-                                item_name, df, parent_name or target_folder
-                            )
-                            item = QTreeWidgetItem(
-                                [item_name, "File", "Original", f"{len(df):,} rows"]
-                            )
-                            node.tree_item = item
-                            container = (
-                                name_to_item[parent_name]
-                                if parent_name in name_to_item
-                                else parent_item
-                            )
-                            if container:
-                                container.addChild(item)
-                                container.setExpanded(True)
-                            else:
-                                self.tree.addTopLevelItem(item)
-                            name_to_item[item_name] = item
-                self._log(f"Loaded HDF5 project: {path.name}")
-            else:
-                # legacy: put datasets under a folder named after file
-                folder = path.stem
-                folder_node = self.project.add_folder(folder, target_folder)
-                folder_item = QTreeWidgetItem([folder, "Folder", "-", "-"])
-                folder_node.tree_item = folder_item
-                if parent_item:
-                    parent_item.addChild(folder_item)
-                    parent_item.setExpanded(True)
+                            # Older exports encode paths instead of storing explicit keys.
+                            legacy = str(row["path"]).replace("\\", "/").replace("/", "__").replace(".", "_").replace(" ", "_")
+                            key = str(row["data_key"]) if "data_key" in meta else f"/data/{legacy}"
+                            staged.add_file(name, store.get(key), parent)
                 else:
-                    self.tree.addTopLevelItem(folder_item)
-                for key in keys:
-                    if key.startswith("/_"):
-                        continue
-                    dataset_name = key.strip("/")
-                    df = store.get(key)
-                    node = self.project.add_file(dataset_name, df, folder)
-                    item = QTreeWidgetItem(
-                        [dataset_name, "Dataset", "Original", f"{len(df):,} rows"]
-                    )
-                    node.tree_item = item
-                    folder_item.addChild(item)
-                    folder_item.setExpanded(True)
-                self._log(f"Loaded legacy HDF5: {path.name}")
+                    staged.add_folder(path.stem)
+                    for key in store.keys():
+                        if not key.startswith("/_"):
+                            staged.add_file(key.strip("/"), store.get(key), path.stem)
+            conflicts = set(staged.nodes) & set(self.project.nodes) if not replace else set()
+            if conflicts:
+                raise ValueError(f"Names already in project: {sorted(conflicts)}")
+            # Build detached items before committing the validated project.
+            for node in staged.nodes.values():
+                node.tree_item = QTreeWidgetItem([
+                    node.name, "Folder" if node.is_folder else "File",
+                    "-" if node.is_folder else "Original",
+                    "-" if node.is_folder else f"{len(node.data):,} rows",
+                ])
+                if node.parent_folder:
+                    staged.nodes[node.parent_folder].tree_item.addChild(node.tree_item)
+            blocker = QtCore.QSignalBlocker(self.tree)
+            if replace:
+                self.tree.clear()
+                self.project = InMemoryProject()
+            for name in staged.root_items:
+                node = staged.nodes[name]
+                node.parent_folder = target_folder
+                if parent_item is not None:
+                    parent_item.addChild(node.tree_item)
+                    self.project.nodes[target_folder].children.append(name)
+                else:
+                    self.tree.addTopLevelItem(node.tree_item)
+                    self.project.root_items.append(name)
+            self.project.nodes.update(staged.nodes)
+            del blocker
+            self.plot_data()
+            self._log(f"Loaded HDF5 project: {path.name}")
+        except (OSError, ValueError, KeyError, TypeError, ImportError, RuntimeError) as exc:
+            QMessageBox.critical(self, "Import Error", str(exc))
 
 
 def gui_easy_data() -> None:
