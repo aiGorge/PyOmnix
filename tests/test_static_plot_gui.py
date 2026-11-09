@@ -1,5 +1,6 @@
 """Static plotting uses immutable input snapshots and guarded image exports."""
 import os
+from io import BytesIO
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -63,12 +64,14 @@ def test_size_export_formats_and_window_resize(editor, tmp_path):
     window.resize(1500, 950)
     Q.QApplication.processEvents()
     np.testing.assert_allclose(window.figure.get_size_inches(), [5, 4])
-    for suffix in ["png", "pdf", "svg"]:
+    for suffix in ["png", "pdf", "svg", "jpg", "jpeg"]:
         path = tmp_path / ("figure." + suffix)
         assert window.save_to(path)
         assert path.stat().st_size > 100
     with Image.open(tmp_path / "figure.png") as image:
         assert image.size == (1500, 1200)
+    with Image.open(tmp_path / "figure.jpg") as image:
+        assert image.format == "JPEG" and image.size == (1500, 1200)
     assert (tmp_path / "figure.pdf").read_bytes().startswith(b"%PDF")
     svg = (tmp_path / "figure.svg").read_text(encoding="utf-8")
     assert 'width="360pt"' in svg and 'height="288pt"' in svg
@@ -181,6 +184,69 @@ def test_image_directory_remembered_after_save_and_reused_on_cancel(editor, tmp_
     window.export_image()
     assert seen == [str(folder / "figure.pdf")]
     assert directories.dialog_path("image_export") == str(folder)
+
+
+@pytest.mark.parametrize("fmt,filter_text", [
+    ("jpg", "JPEG image (*.jpg *.jpeg)"), ("png", "PNG image (*.png)"),
+    ("pdf", "PDF document (*.pdf)"),
+])
+def test_export_dialog_offers_all_formats_and_honors_selection(editor, tmp_path, monkeypatch, fmt, filter_text):
+    window, _ = editor
+    assert [window.controls["format"].itemText(i) for i in range(3)] == ["pdf", "png", "jpg"]
+
+    def choose(*args):
+        assert "*.jpg" in args[3] and "*.png" in args[3] and "*.pdf" in args[3]
+        return str(tmp_path / "chosen.pdf"), filter_text
+
+    monkeypatch.setattr(Q.QFileDialog, "getSaveFileName", choose)
+    window.export_image()
+    assert (tmp_path / f"chosen.{fmt}").is_file()
+    if fmt != "pdf":
+        assert not (tmp_path / "chosen.pdf").exists()
+
+
+def test_jpeg_uses_white_background_when_transparency_enabled(editor, tmp_path):
+    window, _ = editor
+    window.controls["transparent"].setChecked(True)
+    assert window.save_to(tmp_path / "white.jpg")
+    with Image.open(tmp_path / "white.jpg") as image:
+        assert image.mode == "RGB" and image.getpixel((0, 0)) == (255, 255, 255)
+
+
+def test_context_copy_is_full_resolution_png_without_file_or_settings_writes(editor, tmp_path, monkeypatch):
+    window, _ = editor
+    captured = []
+
+    class Clipboard:
+        def setMimeData(self, mime):
+            captured.append(mime)
+
+    monkeypatch.setattr(Q.QApplication, "clipboard", lambda: Clipboard())
+    monkeypatch.setattr(Q.QMenu, "exec", lambda menu, pos: menu.actions()[0])
+    window.controls["width"].setValue(12.7)
+    window.controls["height"].setValue(10.16)
+    window.controls["transparent"].setChecked(True)
+    assert window.apply_preview()
+    window.controls["ylabel"].setText("Latest label")
+    before = set(tmp_path.iterdir())
+    window.canvas.customContextMenuRequested.emit(QtCore.QPoint(10, 10))
+    assert len(captured) == 1
+    mime = captured[0]
+    assert mime.hasImage() and mime.hasFormat("image/png") and not mime.hasUrls()
+    with Image.open(BytesIO(bytes(mime.data("image/png")))) as image:
+        assert image.format == "PNG" and image.size == (1500, 1200)
+        assert image.getpixel((0, 0))[3] == 0
+    assert window.figure.axes[0].get_ylabel() == "Latest label"
+    assert set(tmp_path.iterdir()) == before
+
+
+def test_invalid_plot_does_not_replace_clipboard(editor, monkeypatch):
+    window, _ = editor
+    captured = []
+    monkeypatch.setattr(Q.QApplication, "clipboard", lambda: captured.append("called"))
+    window.controls["xmin"].setText("nan")
+    assert not window.copy_image()
+    assert captured == []
 
 
 def test_button_opens_independent_window_and_keeps_live_preview(monkeypatch):

@@ -149,6 +149,7 @@ class FileNode:
     data: pd.DataFrame | None = None
     modified_data: pd.DataFrame | None = None
     is_modified: bool = False
+    plot_data: pd.DataFrame | None = None  # Temporary calculations, never used for data export.
 
 
 class InMemoryProject:
@@ -203,6 +204,13 @@ class InMemoryProject:
         if node and not node.is_folder:
             node.modified_data = df
             node.is_modified = True
+            node.plot_data = None
+
+    def get_plot_data(self, name: str) -> pd.DataFrame | None:
+        node = self.nodes.get(name)
+        if node is not None and node.plot_data is not None:
+            return node.plot_data
+        return self.get_current_data(name)
 
     def delete_item(self, name: str) -> None:
         node = self.nodes.get(name)
@@ -214,6 +222,7 @@ class InMemoryProject:
         else:
             node.data = None
             node.modified_data = None
+            node.plot_data = None
         # unlink from parent
         if node.parent_folder and node.parent_folder in self.nodes:
             self.nodes[node.parent_folder].children = [
@@ -436,10 +445,12 @@ class EasyDataWindow(QMainWindow):
         self.btn_plot = QPushButton("Plot (Static)")
         self.btn_split = QPushButton("Split Sweeps")
         self.btn_export = QPushButton("Export")
+        self.btn_calculate = QPushButton("Calculate")
         for b, tip in (
             (self.btn_plot, "Open a static figure editor using selected data and X/Y columns"),
             (self.btn_split, "Detect and split multi-sweep files"),
             (self.btn_export, "Export selected files/folders"),
+            (self.btn_calculate, "Calculate temporary columns for plotting only"),
         ):
             b.setToolTip(tip)
             try:
@@ -450,6 +461,7 @@ class EasyDataWindow(QMainWindow):
         ops_layout.addWidget(self.btn_split)
         ops_layout.addWidget(self.btn_export)
         left_layout.addWidget(ops_group)
+        left_layout.addWidget(self.btn_calculate)
 
         # Debug log
         self.log_text = QTextEdit(left_panel)
@@ -485,6 +497,7 @@ class EasyDataWindow(QMainWindow):
         self.btn_plot.clicked.connect(self.open_static_plot)
         self.btn_split.clicked.connect(self.split_sweeps)
         self.btn_export.clicked.connect(self.export_selected)
+        self.btn_calculate.clicked.connect(self.calculate_plot_column)
         self.tree.itemSelectionChanged.connect(self.on_selection_changed)
         self.combo_x.currentIndexChanged.connect(self.plot_data)
         self.combo_y.currentIndexChanged.connect(self.plot_data)
@@ -543,7 +556,7 @@ class EasyDataWindow(QMainWindow):
         return None
 
     def _update_axis_combos_from_name(self, name: str) -> None:
-        df = self.project.get_current_data(name)
+        df = self.project.get_plot_data(name)
         if df is None:
             return
         cols = list(map(str, df.columns))
@@ -692,6 +705,42 @@ class EasyDataWindow(QMainWindow):
         self._log("Deleted item(s)")
 
     # ------------------------------ Plot & update -----------------------------
+    def calculate_plot_column(self) -> None:
+        from .column_calculator import ColumnCalculatorDialog
+
+        names = []
+        for item in self._selected_items():
+            name = self._item_name(item)
+            if name:
+                names.extend(self.project.get_files_recursive(name))
+        names = list(dict.fromkeys(names))
+        if not names:
+            QMessageBox.information(self, "Calculate", "Select files or folders first.")
+            return
+        datasets = []
+        for name in names:
+            frame = self.project.get_plot_data(name)
+            if frame is None:
+                QMessageBox.warning(self, "Calculate", f"{name}: no data available")
+                return
+            datasets.append((name, frame))
+        dialog = ColumnCalculatorDialog(datasets, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        # All files have been validated. Original/export data remain untouched.
+        for name, frame in dialog.results.items():
+            node = self.project.nodes[name]
+            node.plot_data = frame
+            if node.tree_item is not None:
+                node.tree_item.setText(2, "Plot calculations")
+        x = self.combo_x.currentText()
+        with QtCore.QSignalBlocker(self.combo_x), QtCore.QSignalBlocker(self.combo_y):
+            self._update_axis_combos_from_name(names[0])
+            if self.combo_x.findText(x) >= 0:
+                self.combo_x.setCurrentText(x)
+            self.combo_y.setCurrentText(dialog.output_name)
+        self.plot_data()
+
     def open_static_plot(self) -> None:
         from .static_plot_gui import StaticPlotWindow
 
@@ -707,7 +756,7 @@ class EasyDataWindow(QMainWindow):
             return
         datasets = []
         for name in names:
-            data = self.project.get_current_data(name)
+            data = self.project.get_plot_data(name)
             if data is None or x not in data.columns or y not in data.columns:
                 QMessageBox.warning(self, "Static plot", f"{name}: missing data or selected columns")
                 return
@@ -766,7 +815,7 @@ class EasyDataWindow(QMainWindow):
         # Prepare data and update Plotly traces on the figure directly
         valid = []
         for idx, fname in enumerate(files):
-            df = self.project.get_current_data(fname)
+            df = self.project.get_plot_data(fname)
             if df is None or x_col not in df.columns or y_col not in df.columns:
                 continue
             valid.append((idx, fname, df[x_col], df[y_col]))
@@ -1153,6 +1202,17 @@ class EasyDataWindow(QMainWindow):
         if not x_col or not y_col:
             QMessageBox.warning(self, "Select columns", "Please select X and Y columns first.")
             return
+        for name in files:
+            node = self.project.nodes[name]
+            data = self.project.get_current_data(name)
+            if node.plot_data is not None and data is not None and (
+                x_col not in data.columns or y_col not in data.columns
+            ):
+                QMessageBox.warning(
+                    self, "Plot-only columns",
+                    "Calculated columns are for plotting only. Select original X/Y columns to export data.",
+                )
+                return
         p, _ = QFileDialog.getSaveFileName(
             self, "Save Excel", dialog_path("data_export", "combined.xlsx"), "Excel files (*.xlsx)"
         )

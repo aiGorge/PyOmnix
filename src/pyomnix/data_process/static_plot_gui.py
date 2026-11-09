@@ -137,7 +137,7 @@ class StaticPlotWindow(Q.QMainWindow):
             self._number(canvas_form, key, key.title() + " boundary (fraction)", default, 0, 1)
 
         export = self._section("Export")
-        self._choice(export, "format", "Format", ["pdf", "svg", "png"])
+        self._choice(export, "format", "Format", ["pdf", "png", "jpg"])
         self._choice(export, "dpi", "PNG / raster DPI", ["300", "600", "150", "1200"])
         self._check(export, "transparent", "Transparent background", False)
         self._check(export, "tight", "Crop whitespace (changes output size)", False)
@@ -381,6 +381,8 @@ class StaticPlotWindow(Q.QMainWindow):
         if self.figure is not None:
             plt.close(self.figure)
         self.figure, self.canvas = figure, canvas
+        canvas.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
+        canvas.customContextMenuRequested.connect(self._show_image_menu)
         self.scroll.setWidget(canvas)
         self.toolbar = _ExportToolbar(canvas, self)
         self.preview_layout.addWidget(self.toolbar)
@@ -399,6 +401,50 @@ class StaticPlotWindow(Q.QMainWindow):
         finally:
             self._syncing = False
 
+    def _image_bytes(self, fmt):
+        """Render the complete figure at export resolution without creating a file."""
+        # Qt canvas resize events quantize to screen pixels. Restore the requested
+        # physical dimensions so repeated previews cannot change the exported size.
+        self.figure.set_size_inches(self._value("width") / 2.54,
+                                    self._value("height") / 2.54, forward=False)
+        buffer = BytesIO()
+        options = {}
+        if fmt in {"jpg", "jpeg"}:
+            # JPEG has no alpha channel; always composite onto white.
+            options.update(facecolor="white", edgecolor="white")
+        with mpl.rc_context({"savefig.bbox": None, "pdf.fonttype": 42, "svg.fonttype": "path"}):
+            self.figure.savefig(
+                buffer, format=fmt, dpi=int(self._value("dpi")),
+                transparent=self._value("transparent") and fmt not in {"jpg", "jpeg"},
+                bbox_inches="tight" if self._value("tight") else None, **options,
+            )
+        return buffer.getvalue()
+
+    def _show_image_menu(self, position):
+        menu = Q.QMenu(self)
+        copy_action = menu.addAction("Copy image")
+        if menu.exec(self.canvas.mapToGlobal(position)) is copy_action:
+            self.copy_image()
+
+    def copy_image(self):
+        if self._dirty or self.figure is None:
+            if not self.apply_preview():
+                return False
+        try:
+            png = self._image_bytes("png")
+            image = QtGui.QImage.fromData(png, "PNG")
+            if image.isNull():
+                raise RuntimeError("Could not render the clipboard image")
+            mime = QtCore.QMimeData()
+            mime.setImageData(image)
+            mime.setData("image/png", png)
+            Q.QApplication.clipboard().setMimeData(mime)
+        except (ValueError, RuntimeError, OSError) as exc:
+            Q.QMessageBox.critical(self, "Copy failed", str(exc))
+            return False
+        self.status.setText("Image copied as PNG — no file created")
+        return True
+
     def save_to(self, path):
         """Render to memory, then exclusively create the requested image file."""
         if self._dirty or self.figure is None:
@@ -406,31 +452,36 @@ class StaticPlotWindow(Q.QMainWindow):
                 return False
         target = Path(path).resolve()
         fmt = target.suffix.lower().lstrip(".")
-        if fmt not in {"pdf", "svg", "png"}:
-            raise ValueError("Use a .pdf, .svg or .png filename")
+        if fmt not in {"pdf", "svg", "png", "jpg", "jpeg"}:
+            raise ValueError("Use a .jpg, .png or .pdf filename (.jpeg and .svg are also accepted)")
         if target in self.source_paths or ":" in target.name:
             raise ValueError("Input files cannot be used as export destinations")
-        buffer = BytesIO()
-        with mpl.rc_context({"savefig.bbox": None, "pdf.fonttype": 42, "svg.fonttype": "path"}):
-            self.figure.savefig(buffer, format=fmt, dpi=int(self._value("dpi")),
-                                transparent=self._value("transparent"),
-                                bbox_inches="tight" if self._value("tight") else None)
+        image_bytes = self._image_bytes(fmt)
         with target.open("xb") as output:
-            output.write(buffer.getvalue())
+            output.write(image_bytes)
         remember_directory("image_export", target.parent)
         self.status.setText(f"Saved: {target.name}")
         return True
 
     def export_image(self):
         fmt = self._value("format")
-        path, _ = Q.QFileDialog.getSaveFileName(
+        filters = {"jpg": "JPEG image (*.jpg *.jpeg)", "png": "PNG image (*.png)",
+                   "pdf": "PDF document (*.pdf)"}
+        path, selected_filter = Q.QFileDialog.getSaveFileName(
             self, "Export static figure", dialog_path("image_export", f"figure.{fmt}"),
-            f"{fmt.upper()} image (*.{fmt})"
+            ";;".join(filters.values()), filters[fmt],
         )
         if not path:
             return
-        if not Path(path).suffix:
+        selected_format = next((key for key, value in filters.items() if value == selected_filter), None)
+        if selected_format:
+            fmt = selected_format
+        suffix = Path(path).suffix.lower()
+        if not suffix:
             path += "." + fmt
+        elif selected_format and suffix in {".pdf", ".png", ".jpg", ".jpeg", ".svg"}:
+            if not (fmt == "jpg" and suffix == ".jpeg"):
+                path = str(Path(path).with_suffix("." + fmt))
         try:
             self.save_to(path)
         except (OSError, ValueError, RuntimeError) as exc:

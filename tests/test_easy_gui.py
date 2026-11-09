@@ -250,3 +250,98 @@ def test_hdf_roundtrip_collision_and_readonly(window, tmp_path, monkeypatch):
     assert window.project.get_current_data("a_b")["x"].tolist() == [2]
     window._export_hdf5(["a.b"])
     assert (target.read_bytes(), target.stat().st_mtime_ns) == before
+
+
+def test_plot_calculation_is_separate_from_all_export_data(window, tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from pyomnix.data_process import column_calculator as calculator
+    from pyomnix.data_process.static_plot_gui import StaticPlotWindow
+
+    source = tmp_path / "input.csv"
+    source.write_text("V,I\n2,1\n8,2\n", encoding="utf-8")
+    before = source.read_bytes(), source.stat().st_mtime_ns
+    original = window._load_text_file(source)
+    node = window.project.add_file("sample", original)
+    item = gui.QTreeWidgetItem(["sample", "File", "Original", "2 rows"])
+    node.tree_item = item
+    window.tree.addTopLevelItem(item)
+    item.setSelected(True)
+
+    def accept(dialog):
+        dialog.name_edit.setText("R")
+        dialog.expression_edit.setText("V/I")
+        assert dialog.preview_result()
+        return gui.QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(calculator.ColumnCalculatorDialog, "exec", accept)
+    files_before_calculation = set(tmp_path.iterdir())
+    window.btn_calculate.click()
+    assert set(tmp_path.iterdir()) == files_before_calculation
+    assert window.project.get_plot_data("sample")["R"].tolist() == [2, 4]
+    assert list(window.project.get_current_data("sample").columns) == ["V", "I"]
+    assert not node.is_modified and node.modified_data is None
+    assert window.combo_y.currentText() == "R"
+    assert list(window.fig.data[0].y) == [2, 4]
+    window.open_static_plot()
+    static = window.findChildren(StaticPlotWindow)[0]
+    assert list(static.figure.axes[0].lines[0].get_ydata()) == [2, 4]
+    static.close()
+
+    output = tmp_path / "export.csv"
+    monkeypatch.setattr(gui.QFileDialog, "getSaveFileName", lambda *a: (str(output), ""))
+    window._export_csv(["sample"])
+    pd.testing.assert_frame_equal(pd.read_csv(output), original)
+    # Excel X/Y export must reject the derived column before opening a save dialog.
+    warnings = []
+    monkeypatch.setattr(gui.QMessageBox, "warning", lambda *a: warnings.append(a[-1]))
+    window._export_excel(["sample"])
+    assert warnings and "plotting only" in warnings[0]
+
+    # Capture exactly what the HDF writer receives, without requiring optional tables.
+    written = {}
+
+    class Store:
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def put(self, key, frame, **kwargs):
+            written[key] = frame.copy(deep=True)
+
+    monkeypatch.setitem(sys.modules, "tables", SimpleNamespace())
+    monkeypatch.setattr(gui.pd, "HDFStore", Store)
+    monkeypatch.setattr(gui.QFileDialog, "getSaveFileName", lambda *a: (str(tmp_path / "export.h5"), ""))
+    window._export_hdf5(["sample"])
+    pd.testing.assert_frame_equal(written["/data/item_0"], original)
+    assert (source.read_bytes(), source.stat().st_mtime_ns) == before
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["export.csv", "export.h5", "input.csv", "settings.ini"]
+
+
+def test_calculation_dialog_error_and_cancel_do_not_change_plot_data(window, monkeypatch):
+    from pyomnix.data_process import column_calculator as calculator
+    frame = pd.DataFrame({"A": [1., 2.]})
+    node = window.project.add_file("file", frame)
+    item = gui.QTreeWidgetItem(["file"])
+    node.tree_item = item
+    window.tree.addTopLevelItem(item)
+    item.setSelected(True)
+
+    def cancel(dialog):
+        dialog.name_edit.setText("bad")
+        dialog.expression_edit.setText("A/0")
+        assert not dialog.preview_result()
+        assert not dialog.results
+        dialog.expression_edit.setText("A*2")
+        assert dialog.preview_result()
+        return gui.QDialog.DialogCode.Rejected
+
+    monkeypatch.setattr(calculator.ColumnCalculatorDialog, "exec", cancel)
+    window.calculate_plot_column()
+    assert node.plot_data is None
+    pd.testing.assert_frame_equal(window.project.get_current_data("file"), frame)
