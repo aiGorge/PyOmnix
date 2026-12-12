@@ -1125,9 +1125,11 @@ def scatter_to_candle(
     Behavior:
     - interval_mode == "count": group sequentially by fixed point counts per candle.
       ``interval`` should be an int (points per candle). If None, an automatic size
-      is chosen to target about 100 candles.
+      is chosen to target about 100 candles. The final group may contain fewer points.
     - interval_mode == "val": group by x-value ranges. For numeric x, ``interval``
-      is the bin width. For datetime-like x, ``interval`` can be a pandas offset alias
+      is the bin width. Numeric bins start at multiples of this width and are
+      left-closed by default. Empty bins are omitted. For datetime-like x,
+      ``interval`` can be a pandas offset alias
       (e.g. ``"5min"``) or a ``pd.Timedelta``. If ``interval`` is None, the total
       x-range is split into ``num_bins`` equal bins.
     - ``x`` is the midpoint of each candle interval.
@@ -1138,6 +1140,7 @@ def scatter_to_candle(
     """
     import pandas as pd
 
+    logger.validate(interval_mode in ("count", "val"), "interval_mode must be 'count' or 'val'")
     logger.validate(
         x_col in scatter_df.columns and y_col in scatter_df.columns,
         "x_col and y_col must exist in DataFrame",
@@ -1159,7 +1162,7 @@ def scatter_to_candle(
         return (right - left) * candle_width_ratio
 
     def _agg_group(g: pd.DataFrame, x_name: str, y_name: str, *, x_value: Any, width: Any) -> dict[str, Any]:
-        g_sorted = g.sort_values(by=x_name)
+        g_sorted = g.sort_values(by=x_name, kind="stable")
         return {
             "x": x_value,
             "low": g_sorted[y_name].min(),
@@ -1171,10 +1174,14 @@ def scatter_to_candle(
 
     if interval_mode == "count":
         # Group sequentially by point count (after sorting by x)
-        df_sorted = df.sort_values(by=x_col).reset_index(drop=True)
+        df_sorted = df.sort_values(by=x_col, kind="stable").reset_index(drop=True)
         n = len(df_sorted)
-        if isinstance(interval, int) and interval > 0:
-            window_size = interval
+        if interval is not None:
+            logger.validate(
+                isinstance(interval, (int, np.integer)) and not isinstance(interval, bool) and interval > 0,
+                "For interval_mode='count', interval must be a positive integer",
+            )
+            window_size = int(interval)
         else:
             target_candles = num_bins if (isinstance(num_bins, int) and num_bins > 0) else 100
             window_size = max(1, int(np.ceil(n / target_candles)))
@@ -1298,7 +1305,7 @@ def scatter_to_candle(
     if df_n.empty:
         return pd.DataFrame(columns=["x", "low", "high", "start", "end", "width"]).copy()
     df_n["__x"] = x_num.loc[df_n.index]
-    df_n = df_n.sort_values(by="__x")
+    df_n = df_n.sort_values(by="__x", kind="stable")
 
     if interval is not None:
         logger.validate(
@@ -1306,29 +1313,23 @@ def scatter_to_candle(
             "For interval_mode='val' with numeric x, interval must be a positive number",
         )
         width = float(interval)
-        x_min = df_n["__x"].min()
-        x_max = df_n["__x"].max()
-        if x_min == x_max:
-            rec = _agg_group(df_n, "__x", y_col, x_value=x_min, width=0.0)
-            return pd.DataFrame([rec], columns=["x", "low", "high", "start", "end", "width"]).copy()
-        start_edge = np.floor(x_min / width) * width
-        end_edge = np.ceil(x_max / width) * width
-        # Ensure inclusive end by adding one step
-        edges = np.arange(start_edge, end_edge + width, width)
+        first_bin = int(np.floor(df_n["__x"].min() / width))
+        last_bin = int(np.floor(df_n["__x"].max() / width))
+        if first_bin * width > df_n["__x"].min():
+            first_bin -= 1
+        # Include the bin beginning at the maximum when it is a left boundary.
+        edges = np.arange(first_bin, last_bin + 2) * width
         cats = pd.cut(
             df_n["__x"],
             bins=edges,
+            labels=False,
             right=(closed == "right"),
             include_lowest=True,
         )
         df_n["__bin"] = cats
         records = []
-        for _, g in df_n.groupby("__bin", dropna=True, observed=False):
-            if g.empty:
-                continue
-            interval_obj = g["__bin"].iloc[0]
-            left_edge = float(interval_obj.left)
-            right_edge = float(interval_obj.right)
+        for bin_index, g in df_n.groupby("__bin"):
+            left_edge, right_edge = edges[bin_index : bin_index + 2]
             rec = _agg_group(
                 g,
                 "__x",
