@@ -290,7 +290,7 @@ class PlotlyDashWidget(QWidget):
         layout = QVBoxLayout(self)
         layout.addWidget(self.view)
 
-    def load_dash(self, url: str = "http://localhost:11235") -> None:
+    def load_dash(self, url: str) -> None:
         self.view.setUrl(QtCore.QUrl(url))
 
 
@@ -493,10 +493,8 @@ class EasyDataWindow(QMainWindow):
 
         # Create DataManipulator and Dash app for the figure, then load in web view
         self.dm = DataManipulator(1)
-        # Start Dash on background thread (will choose a free port starting from 11235)
-        self.dm.create_dash(self.fig, port=11235, browser_open=False)
-        # Poll until port is known, then load the URL into the web view
-        self._dash_load_attempts = 0
+        # Leave the measurement server's preferred port available.
+        self.dm.create_dash(self.fig, port=0, browser_open=False)
         self._schedule_dash_load()
 
         # Connections
@@ -535,8 +533,10 @@ class EasyDataWindow(QMainWindow):
         try:
             if getattr(self, "dm", None) is not None:
                 self.dm.stop_dash()
-        except Exception:
-            pass
+        except TimeoutError as exc:
+            self._log(str(exc), log_type="error")
+            event.ignore()
+            return
         super().closeEvent(event)
 
     # ------------------------------- UI helpers -------------------------------
@@ -869,19 +869,10 @@ class EasyDataWindow(QMainWindow):
 
     # ------------------------------- Dash utils -------------------------------
     def _schedule_dash_load(self) -> None:
-        """Poll for Dash server port and load it into the web view when ready."""
-        try:
-            port = getattr(self.dm, "_dash_port", None)
-            host = getattr(self.dm, "_dash_host", "127.0.0.1")
-            if port is not None:
-                self.plot_widget.load_dash(f"http://{host}:{port}")
-                return
-        except Exception:
-            pass
-        # Retry a few times with small delay
-        if self._dash_load_attempts < 20:
-            self._dash_load_attempts += 1
-            QtCore.QTimer.singleShot(200, self._schedule_dash_load)
+        url = self.dm.get_dash_url()
+        if url is None:
+            raise RuntimeError("EasyData Dash server has no listening address")
+        self.plot_widget.load_dash(url)
 
     # --------------------------------- Split ---------------------------------
     def split_sweeps(self) -> None:
